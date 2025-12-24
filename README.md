@@ -334,10 +334,10 @@ If you use this toolkit in your research, please cite:
 
 ```bibtex
 @software{adaptive_quant_toolkit,
-  title = {Adaptive Quantization Toolkit: Model-Adaptive LLM Quantization},
+  title = {Model-Adaptive Calibration for Post-Training Quantization: Data Characteristics and Hyperparameter Optimization},
   author = {Your Name},
-  year = {2024},
-  url = {https://github.com/yourusername/adaptive-quant-toolkit}
+  year = {2025},
+  url = {https://github.com/ENTER-FACTORY/adaptive-quant-toolkit}
 }
 ```
 
