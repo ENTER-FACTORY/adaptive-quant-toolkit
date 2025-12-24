@@ -1,0 +1,22 @@
+# Core dependencies
+torch>=2.0.0
+transformers>=4.35.0
+datasets>=2.14.0
+numpy>=1.24.0
+tqdm>=4.65.0
+pyyaml>=6.0
+accelerate>=0.24.0
+
+# Quantization backends
+llmcompressor>=0.1.0
+
+# Optional: for evaluation
+lm-eval>=0.4.0
+
+# Development dependencies (install with pip install -e ".[dev]")
+# pytest>=7.0.0
+# pytest-cov>=4.0.0
+# black>=23.0.0
+# isort>=5.12.0
+# flake8>=6.0.0
+# mypy>=1.0.0

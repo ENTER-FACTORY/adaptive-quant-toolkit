@@ -1,0 +1,128 @@
+# Adaptive Quantization Toolkit - Default Configuration
+# =====================================================
+
+# Model Configuration
+model:
+  type: auto  # auto, domain, general
+  domain: null  # code, math, biomedical, legal, finance
+  trust_remote_code: true
+
+# Data Selection Configuration
+data:
+  # ACDM (Activation Centroid Distance Metric) settings
+  acdm:
+    enabled: true
+    gamma: 1.0  # Balance factor between mean and std alignment
+    eval_datasets:
+      - mmlu
+      - gsm8k
+      - humaneval
+    eval_samples_per_dataset: 128
+    candidate_pool_size: 5000
+    cache_centroids: true
+    cache_dir: "./acdm_cache"
+  
+  # Task-aligned matching for domain models
+  task_matching:
+    enabled: true
+    sources:
+      code: S-code
+      math: S-math
+      biomedical: S-bio
+      legal: S-legal
+      finance: S-finance
+      general: G
+  
+  # Multi-source mixing for general models
+  mixing:
+    enabled: true
+    default_strategy: balanced
+    strategies:
+      balanced:
+        datasets: [S-math, G]
+        ratios: [0.3, 0.7]
+      code_focused:
+        datasets: [S-code, G]
+        ratios: [0.5, 0.5]
+      math_focused:
+        datasets: [S-math, G]
+        ratios: [0.5, 0.5]
+      diverse:
+        datasets: [S-code, S-math, G]
+        ratios: [0.3, 0.3, 0.4]
+
+# Quantization Configuration
+quantization:
+  # Algorithm selection (auto-selected based on model type if null)
+  algorithm: null  # AWQ, GPTQ, SmoothQuant+GPTQ
+  
+  # Format
+  format: w4a16  # w4a16, w8a16, w8a8
+  
+  # Hyperparameters
+  symmetric: true
+  group_size: 128
+  
+  # AWQ-specific
+  awq:
+    duo_scaling: true
+    targets: [Linear]
+    ignore: [lm_head]
+  
+  # GPTQ-specific
+  gptq:
+    block_size: 128
+    dampening_frac: 0.01
+    targets: Linear
+    ignore: [lm_head]
+  
+  # SmoothQuant-specific
+  smoothquant:
+    alpha: 0.8
+
+# Stability Configuration
+stability:
+  level: high  # high, medium, low
+  
+  # Level-specific settings
+  high:
+    awq:
+      seq_length: 1024
+      num_samples: 64
+    gptq:
+      seq_length: 2048
+      num_samples: 256
+  
+  medium:
+    awq:
+      seq_length: 512
+      num_samples: 32
+    gptq:
+      seq_length: 1024
+      num_samples: 128
+  
+  low:
+    awq:
+      seq_length: 256
+      num_samples: 16
+    gptq:
+      seq_length: 512
+      num_samples: 64
+
+# Output Configuration
+output:
+  base_dir: "./quantized_output"
+  save_compressed: true
+  save_config: true
+  save_metadata: true
+
+# Device Configuration
+device:
+  target: "cuda:0"
+  offload: null
+
+# Logging Configuration
+logging:
+  level: INFO
+  file: null
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
