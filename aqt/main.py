@@ -9,6 +9,7 @@ High-level API that orchestrates the complete model-adaptive quantization pipeli
 """
 
 import os
+import yaml
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,55 @@ from aqt.algorithms.gptq import GPTQQuantizer, GPTQConfig
 from aqt.algorithms.smoothquant import SmoothQuantGPTQQuantizer, SmoothQuantGPTQConfig
 from aqt.utils.io import save_json, create_experiment_dir, save_experiment_results
 from aqt.utils.gpu import cleanup_gpu, get_gpu_memory_info
+
+
+# Default config file path (relative to package)
+DEFAULT_CONFIG_PATH = Path(__file__).parent.parent / "configs" / "default.yaml"
+
+
+def load_config(config_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """
+    Load configuration from YAML file.
+    
+    Args:
+        config_path: Path to config file. If None, uses default config.
+        
+    Returns:
+        Configuration dictionary
+    """
+    if config_path is None:
+        config_path = DEFAULT_CONFIG_PATH
+    
+    config_path = Path(config_path)
+    
+    if not config_path.exists():
+        print(f"Warning: Config file not found at {config_path}, using defaults")
+        return {}
+    
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    
+    return config or {}
+
+
+def deep_merge(base: Dict, override: Dict) -> Dict:
+    """
+    Deep merge two dictionaries. Override values take precedence.
+    
+    Args:
+        base: Base dictionary
+        override: Override dictionary
+        
+    Returns:
+        Merged dictionary
+    """
+    result = base.copy()
+    for key, value in override.items():
+        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
 
 
 @dataclass
@@ -76,45 +126,74 @@ class AdaptiveQuantizer:
     - ACDM-based data selection for general models
     - Task-aligned matching for domain models
     - Production-ready configuration generation
+    - YAML configuration file support
     
     Example:
+        >>> # Using config file
         >>> quantizer = AdaptiveQuantizer(
         ...     model_path="/path/to/model",
-        ...     output_dir="./quantized"
+        ...     config_path="./configs/my_config.yaml"
         ... )
-        >>> result = quantizer.run(model_type="auto")
-        >>> print(f"Quantized model at: {result.output_path}")
+        >>> result = quantizer.run()
+        
+        >>> # Override config with parameters
+        >>> result = quantizer.run(model_type="domain", algorithm="GPTQ")
     """
     
     def __init__(
         self,
         model_path: str,
-        output_dir: str = "./quantized_output",
-        device: str = "cuda:0",
-        trust_remote_code: bool = True,
+        config_path: Optional[Union[str, Path]] = None,
+        output_dir: Optional[str] = None,
+        device: Optional[str] = None,
+        trust_remote_code: Optional[bool] = None,
     ):
         """
         Initialize adaptive quantizer.
         
         Args:
             model_path: Path to model or HuggingFace model ID
-            output_dir: Base output directory
-            device: Target device for quantization
-            trust_remote_code: Trust remote code in model configs
+            config_path: Path to YAML config file (uses default if None)
+            output_dir: Base output directory (overrides config)
+            device: Target device for quantization (overrides config)
+            trust_remote_code: Trust remote code in model configs (overrides config)
         """
+        # Load configuration from file
+        self.config = load_config(config_path)
+        self.config_path = config_path
+        
+        # Model path (required)
         self.model_path = model_path
-        self.output_dir = Path(output_dir)
-        self.device = device
-        self.trust_remote_code = trust_remote_code
+        
+        # Apply config with parameter overrides
+        self.output_dir = Path(
+            output_dir 
+            or self.config.get("output", {}).get("base_dir", "./quantized_output")
+        )
+        
+        self.device = (
+            device 
+            or self.config.get("device", {}).get("target", "cuda:0")
+        )
+        
+        self.trust_remote_code = (
+            trust_remote_code 
+            if trust_remote_code is not None 
+            else self.config.get("model", {}).get("trust_remote_code", True)
+        )
         
         # Initialize components
-        self.classifier = ModelClassifier(trust_remote_code=trust_remote_code)
+        self.classifier = ModelClassifier(trust_remote_code=self.trust_remote_code)
         self.advisor = ConfigurationAdvisor()
         self.router = WorkflowRouter(advisor=self.advisor)
         
         # Lazy-loaded components
         self._tokenizer = None
         self._model_info = None
+        
+        # Print loaded config info
+        if config_path:
+            print(f"Loaded configuration from: {config_path}")
     
     @property
     def tokenizer(self) -> AutoTokenizer:
@@ -128,12 +207,33 @@ class AdaptiveQuantizer:
                 self._tokenizer.pad_token = self._tokenizer.eos_token
         return self._tokenizer
     
+    def _get_config_value(self, *keys, default=None):
+        """
+        Get nested config value safely.
+        
+        Args:
+            *keys: Sequence of keys to traverse
+            default: Default value if not found
+            
+        Returns:
+            Config value or default
+        """
+        value = self.config
+        for key in keys:
+            if isinstance(value, dict):
+                value = value.get(key)
+            else:
+                return default
+            if value is None:
+                return default
+        return value
+    
     def run(
         self,
-        model_type: str = "auto",
+        model_type: Optional[str] = None,
         domain_hint: Optional[str] = None,
-        stability_level: str = "high",
-        quantization_format: str = "w4a16",
+        stability_level: Optional[str] = None,
+        quantization_format: Optional[str] = None,
         algorithm: Optional[str] = None,
         mixing_strategy: Optional[str] = None,
         custom_calibration_data: Optional[Dataset] = None,
@@ -142,6 +242,9 @@ class AdaptiveQuantizer:
     ) -> QuantizationResult:
         """
         Run complete adaptive quantization pipeline.
+        
+        All parameters are optional and will use values from config file if not provided.
+        Parameters passed here will override config file values.
         
         Args:
             model_type: Model type ("auto", "domain", "general")
@@ -161,6 +264,15 @@ class AdaptiveQuantizer:
         start_time = time.time()
         timestamp = datetime.now().isoformat()
         
+        # Apply config defaults with parameter overrides
+        model_type = model_type or self._get_config_value("model", "type", default="auto")
+        domain_hint = domain_hint or self._get_config_value("model", "domain")
+        stability_level = stability_level or self._get_config_value("stability", "level", default="high")
+        quantization_format = quantization_format or self._get_config_value("quantization", "format", default="w4a16")
+        algorithm = algorithm or self._get_config_value("quantization", "algorithm")
+        mixing_strategy = mixing_strategy or self._get_config_value("data", "mixing", "default_strategy")
+        eval_datasets = eval_datasets or self._get_config_value("data", "acdm", "eval_datasets", default=["mmlu", "gsm8k", "humaneval"])
+        
         try:
             print("\n" + "=" * 70)
             print("Adaptive Quantization Toolkit")
@@ -168,6 +280,8 @@ class AdaptiveQuantizer:
             print(f"Model: {self.model_path}")
             print(f"Output: {self.output_dir}")
             print(f"Device: {self.device}")
+            if self.config_path:
+                print(f"Config: {self.config_path}")
             
             # Step 1: Model Classification
             print("\n[Step 1/5] Classifying model...")
@@ -242,7 +356,11 @@ class AdaptiveQuantizer:
                 exp_dir,
                 results=result.to_dict(),
                 config=workflow_config.to_dict(),
-                metadata={"model_path": self.model_path},
+                metadata={
+                    "model_path": self.model_path,
+                    "config_file": str(self.config_path) if self.config_path else None,
+                    "loaded_config": self.config,
+                },
             )
             
             print("\n" + "=" * 70)
@@ -278,6 +396,37 @@ class AdaptiveQuantizer:
                 timestamp=timestamp,
                 error=str(e),
             )
+    
+    @classmethod
+    def from_config(
+        cls,
+        config_path: Union[str, Path],
+        model_path: Optional[str] = None,
+        **overrides,
+    ) -> "AdaptiveQuantizer":
+        """
+        Create AdaptiveQuantizer from config file.
+        
+        Args:
+            config_path: Path to YAML config file
+            model_path: Model path (required if not in config)
+            **overrides: Additional parameter overrides
+            
+        Returns:
+            AdaptiveQuantizer instance
+        """
+        config = load_config(config_path)
+        
+        # Get model path from config or parameter
+        final_model_path = model_path or config.get("model", {}).get("path")
+        if not final_model_path:
+            raise ValueError("model_path must be provided either as parameter or in config file")
+        
+        return cls(
+            model_path=final_model_path,
+            config_path=config_path,
+            **overrides,
+        )
     
     def _classify_model(
         self,
@@ -358,6 +507,13 @@ class AdaptiveQuantizer:
         num_samples = full_config.data_volume.num_samples
         seq_length = full_config.data_volume.sequence_length
         
+        # Override from YAML config if available
+        acdm_config = self.config.get("data", {}).get("acdm", {})
+        if acdm_config.get("candidate_pool_size"):
+            candidate_pool_size = acdm_config["candidate_pool_size"]
+        else:
+            candidate_pool_size = 5000
+        
         if workflow_config.workflow_type == WorkflowType.DOMAIN_GPTQ:
             # Task-aligned selection for domain models
             matcher = TaskAlignedMatcher(
@@ -385,30 +541,31 @@ class AdaptiveQuantizer:
             acdm_selector = ACDMSelector(
                 model_path=self.model_path,
                 config=ACDMConfig(
-                    eval_samples_per_dataset=128,
+                    eval_samples_per_dataset=acdm_config.get("eval_samples_per_dataset", 128),
                     selected_samples=num_samples,
                     max_seq_length=seq_length,
                     device=self.device,
+                    gamma=acdm_config.get("gamma", 1.0),
                 ),
                 tokenizer=self.tokenizer,
             )
             
             # Compute centroids
-            eval_list = eval_datasets or ["mmlu", "gsm8k", "humaneval"]
+            eval_list = eval_datasets or acdm_config.get("eval_datasets", ["mmlu", "gsm8k", "humaneval"])
             centroids = acdm_selector.compute_centroids(eval_datasets=eval_list)
             
             # Load candidate pool
             matcher = TaskAlignedMatcher(
                 tokenizer=self.tokenizer,
                 config=TaskMatchConfig(
-                    max_samples=5000,
+                    max_samples=candidate_pool_size,
                     max_seq_length=seq_length,
                 ),
             )
             
             candidate_pool = matcher.get_domain_data(
                 domain=DomainType.GENERAL,
-                num_samples=5000,
+                num_samples=candidate_pool_size,
             )
             
             # Select via ACDM
@@ -446,13 +603,18 @@ class AdaptiveQuantizer:
         seq_length = full_config.data_volume.sequence_length
         num_samples = min(len(calibration_data), full_config.data_volume.num_samples)
         
+        # Get algorithm-specific config from YAML
+        quant_config = self.config.get("quantization", {})
+        
         if algorithm == "AWQ":
+            awq_config = quant_config.get("awq", {})
             quantizer = AWQQuantizer(
                 model_path=self.model_path,
                 config=AWQConfig(
                     num_bits=4 if "w4" in full_config.hyperparams.format.value else 8,
-                    group_size=full_config.hyperparams.group_size,
-                    symmetric=full_config.hyperparams.symmetric,
+                    group_size=quant_config.get("group_size", full_config.hyperparams.group_size),
+                    symmetric=quant_config.get("symmetric", full_config.hyperparams.symmetric),
+                    duo_scaling=awq_config.get("duo_scaling", True),
                 ),
             )
             
@@ -465,12 +627,15 @@ class AdaptiveQuantizer:
             )
         
         elif algorithm == "GPTQ":
+            gptq_config = quant_config.get("gptq", {})
             quantizer = GPTQQuantizer(
                 model_path=self.model_path,
                 config=GPTQConfig(
                     format=full_config.hyperparams.format.value,
-                    group_size=full_config.hyperparams.group_size,
-                    symmetric=full_config.hyperparams.symmetric,
+                    group_size=quant_config.get("group_size", full_config.hyperparams.group_size),
+                    symmetric=quant_config.get("symmetric", full_config.hyperparams.symmetric),
+                    block_size=gptq_config.get("block_size", 128),
+                    dampening_frac=gptq_config.get("dampening_frac", 0.01),
                 ),
             )
             
@@ -483,11 +648,12 @@ class AdaptiveQuantizer:
             )
         
         elif algorithm in ["SmoothQuant+GPTQ", "SmoothQuant"]:
+            sq_config = quant_config.get("smoothquant", {})
             quantizer = SmoothQuantGPTQQuantizer(
                 model_path=self.model_path,
                 config=SmoothQuantGPTQConfig(
                     format=full_config.hyperparams.format.value,
-                    smooth_alpha=0.8,
+                    smooth_alpha=sq_config.get("alpha", 0.8),
                 ),
             )
             
@@ -516,16 +682,21 @@ class AdaptiveQuantizer:
     
     def get_workflow_summary(
         self,
-        model_type: str = "auto",
+        model_type: Optional[str] = None,
         domain_hint: Optional[str] = None,
-        stability_level: str = "high",
-        quantization_format: str = "w4a16",
+        stability_level: Optional[str] = None,
+        quantization_format: Optional[str] = None,
     ) -> str:
         """
         Get workflow summary without running quantization.
         
         Useful for previewing what the toolkit will do.
         """
+        # Apply config defaults
+        model_type = model_type or self._get_config_value("model", "type", default="auto")
+        stability_level = stability_level or self._get_config_value("stability", "level", default="high")
+        quantization_format = quantization_format or self._get_config_value("quantization", "format", default="w4a16")
+        
         model_info = self._classify_model(model_type, domain_hint)
         
         stability_map = {
@@ -547,3 +718,12 @@ class AdaptiveQuantizer:
         )
         
         return self.router.get_workflow_summary(workflow_config)
+    
+    def print_config(self) -> None:
+        """Print current loaded configuration."""
+        import json
+        print("\n" + "=" * 50)
+        print("Loaded Configuration")
+        print("=" * 50)
+        print(json.dumps(self.config, indent=2, default=str))
+        print("=" * 50)
